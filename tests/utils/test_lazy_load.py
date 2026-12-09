@@ -418,6 +418,63 @@ def test_safe_pdf_loader_load_delegates_to_lazy_load(tmp_path):
         assert ld.page_content == lz.page_content
 
 
+def _make_pdf_with_long_number(path, num_pages=3, bad_page=1):
+    """A PDF whose page *bad_page* (0-based) holds a 112-digit number token,
+    longer than pypdf's 64-character limit; every page has its own text."""
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    for i in range(num_pages):
+        writer.add_blank_page(width=612, height=792)
+        page = writer.pages[i]
+        font = DictionaryObject()
+        font[NameObject("/Type")] = NameObject("/Font")
+        font[NameObject("/Subtype")] = NameObject("/Type1")
+        font[NameObject("/BaseFont")] = NameObject("/Helvetica")
+        fonts = DictionaryObject()
+        fonts[NameObject("/F1")] = font
+        resources = DictionaryObject()
+        resources[NameObject("/Font")] = fonts
+        page[NameObject("/Resources")] = resources
+        width = b"1" * 112 + b" w\n" if i == bad_page else b""
+        stream = DecodedStreamObject()
+        stream.set_data(width + f"BT /F1 12 Tf 100 700 Td (Page text {i}) Tj ET".encode())
+        page[NameObject("/Contents")] = stream
+    with open(path, "wb") as f:
+        writer.write(f)
+
+
+def test_safe_pdf_loader_reads_pages_past_a_pypdf_limit(tmp_path):
+    """A page pypdf refuses (LimitReachedError) is read with PDFium, together
+    with the pages after it; earlier pages are not delivered twice."""
+    from pypdf import PdfReader
+    from pypdf.errors import LimitReachedError
+
+    pdf_path = tmp_path / "long_number.pdf"
+    _make_pdf_with_long_number(str(pdf_path))
+    with pytest.raises(LimitReachedError):
+        PdfReader(str(pdf_path)).pages[1].extract_text()
+
+    docs = list(SafePyPDFLoader(str(pdf_path), extract_images=False).lazy_load())
+
+    assert [doc.metadata["page"] for doc in docs] == [0, 1, 2]
+    for i, doc in enumerate(docs):
+        assert f"Page text {i}" in doc.page_content
+        assert doc.metadata["source"] == str(pdf_path)
+
+
+def test_safe_pdf_loader_limit_fallback_with_image_extraction(tmp_path):
+    """With image extraction on, the whole file falls back to PDFium once."""
+    pdf_path = tmp_path / "long_number_images.pdf"
+    _make_pdf_with_long_number(str(pdf_path), bad_page=0)
+
+    docs = SafePyPDFLoader(str(pdf_path), extract_images=True).load()
+
+    assert [doc.metadata["page"] for doc in docs] == [0, 1, 2]
+    assert all(f"Page text {i}" in doc.page_content for i, doc in enumerate(docs))
+
+
 # ---------------------------------------------------------------------------
 # CSV with non-UTF-8 encoding
 # ---------------------------------------------------------------------------

@@ -8,6 +8,8 @@ from typing import Iterator, List, Optional
 import chardet
 
 from langchain_core.documents import Document
+from pypdf.errors import LimitReachedError
+import pypdfium2
 
 from app.config import known_source_ext, PDF_EXTRACT_IMAGES, CHUNK_OVERLAP, logger
 from langchain_community.document_loaders import (
@@ -262,30 +264,75 @@ class SafePyPDFLoader:
         self._temp_filepath = None  # For compatibility with cleanup function
 
     def lazy_load(self) -> Iterator[Document]:
-        """Lazy load PDF documents with automatic fallback on image extraction errors."""
-        loader = PyPDFLoader(self.filepath, extract_images=self.extract_images)
-
+        """Lazy load PDF pages, falling back on image extraction errors and on
+        pypdf parser limits (see ``_pdfium_pages``)."""
         if not self.extract_images:
-            # No image extraction: no fallback needed, stream directly
-            yield from loader.lazy_load()
+            # No image extraction: stream page by page. A page pypdf refuses
+            # switches the rest of the file to PDFium from that page on, so no
+            # page is delivered twice and memory stays bounded.
+            yielded = 0
+            try:
+                for page in PyPDFLoader(self.filepath, extract_images=False).lazy_load():
+                    yield page
+                    yielded += 1
+            except LimitReachedError as e:
+                logger.warning(
+                    f"pypdf limit reached on page {yielded + 1} of {self.filepath}, "
+                    f"reading the rest with PDFium: {e}"
+                )
+                yield from self._pdfium_pages(start=yielded)
             return
 
         # extract_images=True: must collect eagerly so that a mid-stream
         # KeyError doesn't leave already-yielded pages duplicated by the
         # fallback (yield from + try/except would deliver partial + full).
         try:
-            pages = list(loader.lazy_load())
+            pages = list(PyPDFLoader(self.filepath, extract_images=True).lazy_load())
         except KeyError as e:
-            if "/Filter" in str(e):
-                logger.warning(
-                    f"PDF image extraction failed for {self.filepath}, falling back to text-only: {e}"
-                )
-                fallback_loader = PyPDFLoader(self.filepath, extract_images=False)
-                pages = list(fallback_loader.lazy_load())
-            else:
-                # Re-raise if it's a different error
+            if "/Filter" not in str(e):
                 raise
+            logger.warning(
+                f"PDF image extraction failed for {self.filepath}, falling back to text-only: {e}"
+            )
+            pages = list(SafePyPDFLoader(self.filepath, extract_images=False).lazy_load())
+        except LimitReachedError as e:
+            logger.warning(
+                f"pypdf limit reached in {self.filepath}, reading it with PDFium: {e}"
+            )
+            pages = list(self._pdfium_pages(start=0))
         yield from pages
+
+    def _pdfium_pages(self, start: int) -> Iterator[Document]:
+        """Text of pages ``start``.. via PDFium.
+
+        pypdf refuses content streams that exceed its parser limits (for
+        example a number token longer than 64 characters, which some PDF
+        generators write for coordinates), and one such page used to fail
+        the whole file. PDFium reads those pages; the metadata keeps the
+        keys PyPDFLoader sets so chunking and citations stay the same.
+        """
+        document = pypdfium2.PdfDocument(self.filepath)
+        try:
+            total = len(document)
+            for index in range(start, total):
+                page = document[index]
+                textpage = page.get_textpage()
+                try:
+                    text = textpage.get_text_range()
+                finally:
+                    textpage.close()
+                    page.close()
+                yield Document(
+                    page_content=text,
+                    metadata={
+                        "source": self.filepath,
+                        "total_pages": total,
+                        "page": index,
+                        "page_label": str(index + 1),
+                    },
+                )
+        finally:
+            document.close()
 
     def load(self) -> List[Document]:
         """Load PDF documents with automatic fallback on image extraction errors."""
